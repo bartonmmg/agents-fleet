@@ -23,11 +23,23 @@ const ICONS = {
   spark: '<path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M5.6 18.4l2.8-2.8M15.6 8.4l2.8-2.8"/>',
   report: '<path d="M4 19V5M4 19h16M8 15v-4M12 15V8M16 15v-6"/>',
   pause2: '<circle cx="12" cy="12" r="9"/><path d="M10 9v6M14 9v6"/>',
+  moon: '<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>',
+  back: '<path d="M19 12H5M11 18l-6-6 6-6"/>',
+  copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
 };
 const icon = (name) => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
 
 // ---------- estado ----------
-const S = { state: null, selected: null, task: null, activity: [], diff: null, connected: false };
+const S = { state: null, selected: null, task: null, activity: [], diff: null, connected: false, report: { hours: 24, markdown: null, loading: false, audit: null, auditing: false } };
+
+// localStorage puede no estar disponible (modo privado, datos bloqueados): todo con try/catch.
+// Si no hay, se recuerda en memoria hasta recargar la página.
+const memory = {};
+const store = {
+  get(k) { try { return localStorage.getItem(k) ?? memory[k] ?? null; } catch { return memory[k] ?? null; } },
+  set(k, v) { memory[k] = v; try { localStorage.setItem(k, v); } catch { /* queda en memoria */ } },
+};
 
 const COLUMNS = [
   { key: 'proposed', label: 'Propuestas', statuses: ['proposed'], empty: 'Tocá "Proponer mejoras" y el Product Manager sugiere tareas.' },
@@ -109,7 +121,14 @@ function connect() {
 // ---------- render general ----------
 function render() {
   renderTopbar();
+  renderMain();
+}
+
+/** Rutas: el tablero (#/ o vacío) y el informe (#/informe). */
+const isReportRoute = () => location.hash === '#/informe';
+function renderMain() {
   if (!S.state?.project) renderWelcome();
+  else if (isReportRoute()) renderReport();
   else renderBoard();
 }
 
@@ -127,7 +146,6 @@ function renderTopbar() {
       <span class="pill">${MODE_LABEL[st.config.mode] || 'Supervisado'}</span>
       ${st.config.schedule?.enabled ? `<span class="pill ${st.autopilot?.nightActive ? 'live' : ''}" title="Autopilot nocturno"><span class="dot"></span>${st.autopilot?.nightActive ? 'Autopilot trabajando' : `Autopilot ${esc(st.config.schedule.window)}`}</span>` : ''}
       <span class="pill">${working} trabajando · máx. ${st.config.maxConcurrent}</span>
-      <span class="pill" title="Ejecuciones de agentes hoy. Usa tu plan de Claude, sin costo extra.">Plan: ${st.runsToday} / ${st.config.maxAgentRunsPerDay} hoy</span>
       <span class="spacer"></span>
       ${st.proposing
     ? '<button disabled><span class="pulse"></span> Product Manager pensando…</button>'
@@ -136,7 +154,7 @@ function renderTopbar() {
       ${live
     ? `<button data-action="pause">${icon('pause')} Pausar</button>`
     : `<button class="primary" data-action="start" ${st.running ? 'disabled' : ''}>${icon('play')} Iniciar</button>`}
-      <button class="ghost" data-action="report" title="Informe">${icon('report')}</button>
+      <button class="ghost ${isReportRoute() ? 'is-current' : ''}" data-action="report" title="Informe" aria-label="Informe" ${isReportRoute() ? 'aria-current="page"' : ''}>${icon('report')}</button>
       <button class="ghost" data-action="settings" title="Configuración">${icon('gear')}</button>`;
   } else {
     html += '<span class="spacer"></span>';
@@ -198,6 +216,133 @@ function cardHtml(t) {
   </div>`;
 }
 
+// ---------- resumen "Mientras dormías" ----------
+const DAY_MS = 24 * 3600_000;
+const visitKey = () => `fleet.ultimaVisita:${S.state?.project?.repo || ''}`;
+const hhmm = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+const sinceLabel = (ms) => (new Date(ms).toDateString() === new Date().toDateString()
+  ? `las ${hhmm(ms)}`
+  : `el ${new Date(ms).toLocaleDateString('es', { day: 'numeric', month: 'long' })} a las ${hhmm(ms)}`);
+
+/** Qué pasó desde que cerraste el resumen por última vez (o en las últimas 24 h si nunca lo cerraste). */
+function recapData() {
+  const st = S.state;
+  const saved = Date.parse(store.get(visitKey()) || '');
+  const since = Number.isFinite(saved) ? saved : Date.now() - DAY_MS;
+  const after = (iso) => Boolean(iso) && Date.parse(iso) > since;
+  const tasks = st.tasks;
+  const night = st.autopilot?.lastNight;
+  const nightRecent = night && after(night.startedAt) && Date.now() - Date.parse(night.startedAt) < DAY_MS;
+  const autoMerged = tasks.filter((t) => t.status === 'merged' && t.mergedBy === 'autopilot' && after(t.mergedAt));
+  const merged = tasks.filter((t) => t.status === 'merged' && after(t.mergedAt));
+  const ready = tasks.filter((t) => t.status === 'ready_to_merge');
+  const help = tasks.filter((t) => t.status === 'needs_human');
+  const reverted = tasks.filter((t) => t.reverted && after(t.updatedAt));
+  const proposed = tasks.filter((t) => t.status === 'proposed' && after(t.createdAt));
+  // Solo cuenta lo que hicieron los agentes sin vos: lo que integraste a mano no vuelve a abrir el resumen.
+  const news = autoMerged.length || reverted.length || proposed.length
+    || ready.some((t) => after(t.updatedAt)) || help.some((t) => after(t.updatedAt));
+  return { since: Number.isFinite(saved) ? since : null, night: nightRecent ? night : null, show: Boolean(nightRecent || news), autoMerged, merged, ready, help, reverted, proposed };
+}
+
+function recapHtml() {
+  const st = S.state;
+  const r = recapData();
+  if (!r.show) return '';
+  const title = r.night ? 'Mientras dormías' : 'Desde tu última visita';
+  const sub = r.night
+    ? `Autopilot trabajó de ${hhmm(r.night.startedAt)} a ${r.night.endedAt ? hhmm(r.night.endedAt) : 'ahora (sigue en curso)'}.`
+    : r.since ? `Novedades desde ${sinceLabel(r.since)}.` : 'Novedades de las últimas 24 horas.';
+  const tile = (n, label, col, tone, hint) => `<button type="button" class="recap-stat ${n ? tone : ''}" data-action="goto-column" data-col="${col}" title="${esc(hint)}">
+      <span class="num">${n}</span><span class="lbl">${label}</span></button>`;
+  const used = st.runsToday;
+  const max = st.config.maxAgentRunsPerDay || 1;
+  const pct = Math.min(100, Math.round((used / max) * 100));
+  const manual = r.merged.length - r.autoMerged.length;
+  return `<section class="recap" aria-labelledby="recap-title">
+    <div class="recap-head">
+      <span class="recap-icon">${icon(r.night ? 'moon' : 'sun')}</span>
+      <div class="recap-titles"><h2 id="recap-title">${title}</h2><p>${sub}${manual > 0 ? ` También ${manual === 1 ? 'se integró 1' : `se integraron ${manual}`} a mano.` : ''}</p></div>
+      <button class="ghost" data-action="report" aria-label="Ver informe">${icon('report')}<span class="wide-only">Ver informe</span></button>
+      <button class="ghost icon-btn" data-action="dismiss-recap" aria-label="Cerrar el resumen" title="Cerrar: vuelve cuando haya novedades">${icon('x')}</button>
+    </div>
+    <div class="recap-stats">
+      ${tile(r.autoMerged.length, r.autoMerged.length === 1 ? 'Integrada sola' : 'Integradas solas', 'merged', 'ok', 'Ir a Integradas')}
+      ${tile(r.ready.length, 'Esperan tu OK', 'ready', 'warn', 'Ir a Para aprobar')}
+      ${tile(r.help.length, r.help.length === 1 ? 'Necesita tu ayuda' : 'Necesitan tu ayuda', 'help', 'bad', 'Ir a Necesita tu ayuda')}
+      ${tile(r.reverted.length, r.reverted.length === 1 ? 'Revertida' : 'Revertidas', 'help', 'bad', 'Las revertidas quedan en Necesita tu ayuda')}
+      ${tile(r.proposed.length, r.proposed.length === 1 ? 'Propuesta nueva' : 'Propuestas nuevas', 'proposed', 'accent', 'Ir a Propuestas')}
+      <div class="recap-stat plan" title="Ejecuciones de agentes hoy. Usa tu plan de Claude, sin costo extra.">
+        <span class="num">${used}<small> / ${max}</small></span><span class="lbl">Uso del plan hoy</span>
+        <span class="bar ${pct >= 90 ? 'high' : ''}" role="progressbar" aria-label="Uso del plan hoy" aria-valuemin="0" aria-valuemax="${max}" aria-valuenow="${used}"><span style="width:${pct}%"></span></span>
+      </div>
+    </div>
+  </section>`;
+}
+
+function gotoColumn(key) {
+  const col = document.getElementById(`col-${key}`);
+  if (!col) return;
+  col.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+  col.classList.remove('flash');
+  void col.offsetWidth; // reinicia la animación
+  col.classList.add('flash');
+  col.querySelector('.card')?.focus({ preventScroll: true });
+}
+
+// ---------- cabecera de métricas ----------
+const WEEKDAY = ['D', 'L', 'M', 'M', 'J', 'V', 'S'];
+const parseDay = (key) => { const [y, m, d] = key.split('-').map(Number); return new Date(y, m - 1, d); };
+
+/** Barras de integraciones por día (7 días), SVG a mano. */
+function weekChart(perDay) {
+  const max = Math.max(1, ...perDay.map((d) => d.merged));
+  const W = 24; const GAP = 8; const H = 44;
+  const bars = perDay.map((d, i) => {
+    const h = d.merged ? Math.max(4, Math.round((d.merged / max) * H)) : 2;
+    const day = parseDay(d.date);
+    const label = `${day.toLocaleDateString('es', { weekday: 'long', day: 'numeric' })}: ${d.merged} ${d.merged === 1 ? 'integrada' : 'integradas'}`;
+    return `<rect x="${i * (W + GAP) + GAP / 2}" y="${H - h}" width="${W}" height="${h}" rx="3" class="${d.merged ? (i === perDay.length - 1 ? 'today' : 'bar') : 'zero'}"><title>${esc(label)}</title></rect>`;
+  }).join('');
+  const total = perDay.reduce((n, d) => n + d.merged, 0);
+  const width = perDay.length * (W + GAP); // cada día ocupa la misma franja que su etiqueta
+  return `<svg class="week-chart" viewBox="0 0 ${width} ${H}" preserveAspectRatio="none" role="img" aria-label="Integraciones por día, últimos 7 días: ${total} en total">${bars}</svg>
+    <div class="week-days" aria-hidden="true">${perDay.map((d, i) => `<span class="${i === perDay.length - 1 ? 'is-today' : ''}">${WEEKDAY[parseDay(d.date).getDay()]}</span>`).join('')}</div>`;
+}
+
+function metricsHtml() {
+  const m = S.state.metrics;
+  if (!m) return '';
+  const pct = Math.min(100, Math.round((m.runsToday / Math.max(1, m.maxRunsPerDay)) * 100));
+  const autoPct = m.merged7d ? Math.round((m.autoMerged7d / m.merged7d) * 100) : 0;
+  return `<section class="metrics" aria-label="Métricas de la flota">
+    <div class="metric">
+      <span class="lbl">Integradas hoy</span>
+      <span class="num">${m.mergedToday}</span>
+      <span class="sub">${m.merged7d} en 7 días</span>
+    </div>
+    <div class="metric" title="Integradas en 7 días que pasaron QA y revisión sin reintentos ni pedidos de cambios">
+      <span class="lbl">Al primer intento</span>
+      <span class="num">${m.firstTryRate === null ? '—' : `${m.firstTryRate}%`}</span>
+      <span class="sub">${m.merged7d ? `de ${m.merged7d} ${m.merged7d === 1 ? 'integrada' : 'integradas'} en 7 días` : 'Sin integraciones en 7 días'}</span>
+    </div>
+    <div class="metric" title="Integradas en 7 días: solas por la política de Autopilot vs. aprobadas por vos">
+      <span class="lbl">Solas · a mano</span>
+      <span class="num">${m.autoMerged7d}<small> · ${m.manualMerged7d}</small></span>
+      <span class="split" aria-hidden="true"><span style="width:${autoPct}%"></span></span>
+    </div>
+    <div class="metric" title="Ejecuciones de agentes hoy. Usa tu plan de Claude, sin costo extra.">
+      <span class="lbl">Plan hoy</span>
+      <span class="num">${m.runsToday}<small> / ${m.maxRunsPerDay}</small></span>
+      <span class="bar ${pct >= 90 ? 'high' : ''}" role="progressbar" aria-label="Ejecuciones del plan hoy" aria-valuemin="0" aria-valuemax="${m.maxRunsPerDay}" aria-valuenow="${m.runsToday}"><span style="width:${pct}%"></span></span>
+    </div>
+    <div class="metric chart">
+      <span class="lbl">Integraciones · 7 días</span>
+      ${weekChart(m.perDay)}
+    </div>
+  </section>`;
+}
+
 function renderBoard() {
   const st = S.state;
   const tasks = st.tasks;
@@ -206,11 +351,11 @@ function renderBoard() {
   if (st.productFile && !st.productFile.exists) hint += `<div class="hint-bar">${icon('file')} Falta la <b>brújula del producto</b> (${esc(st.productFile.path)}): le dice al Product Manager qué es la app, qué priorizar y qué no tocar. <button data-action="product-file">Crear PRODUCT.md</button></div>`;
   if (!tasks.length) hint += `<div class="hint-bar">${icon('plus')} Empezá cargando una tarea chica y concreta. <button data-action="new-task">Nueva tarea</button></div>`;
   else if (hasQueued && !st.running) hint += `<div class="hint-bar">${icon('play')} Hay tareas en cola. Tocá <b>Iniciar</b> y los agentes empiezan a trabajar. <button class="primary" data-action="start">Iniciar</button></div>`;
-  $('#main').innerHTML = `${hint}<div class="board">${COLUMNS.map((c) => {
+  $('#main').innerHTML = `${recapHtml()}${metricsHtml()}${hint}<div class="board">${COLUMNS.map((c) => {
     let list = tasks.filter((t) => c.statuses.includes(t.status));
     list = c.key === 'merged' ? list.sort((a, b) => b.id - a.id).slice(0, 15) : list.sort((a, b) => a.priority - b.priority || a.id - b.id);
     const extra = c.key === 'proposed' && list.length > 1 ? `<button class="ghost mini" data-action="accept-all" title="Aprobar todas las propuestas">${icon('check')} Todas</button>` : '';
-    return `<section class="column"><h2>${c.label}<span class="count">${tasks.filter((t) => c.statuses.includes(t.status)).length}</span>${extra}</h2>
+    return `<section class="column" id="col-${c.key}" aria-label="${c.label}"><h2>${c.label}<span class="count">${tasks.filter((t) => c.statuses.includes(t.status)).length}</span>${extra}</h2>
       ${list.length ? list.map(cardHtml).join('') : `<div class="empty">${c.empty}</div>`}</section>`;
   }).join('')}</div>`;
 }
@@ -223,7 +368,7 @@ async function openTask(id) {
   $('#drawer').classList.add('open');
   $('#drawer').setAttribute('aria-hidden', 'false');
   $('#scrim').classList.add('open');
-  renderBoard();
+  renderMain();
   await refreshTask();
   S.activity = await api('GET', `/api/tasks/${id}/activity`).catch(() => []);
   renderActivity();
@@ -235,7 +380,7 @@ function closeTask() {
   $('#drawer').classList.remove('open');
   $('#drawer').setAttribute('aria-hidden', 'true');
   $('#scrim').classList.remove('open');
-  if (S.state?.project) renderBoard();
+  if (S.state?.project) renderMain();
 }
 
 let refreshing = null;
@@ -662,25 +807,108 @@ async function createDemo() {
   }
 }
 
-async function reportDialog() {
-  const r = await act(() => api('GET', '/api/report'));
-  if (!r) return;
-  openDialog(`<div class="body">
-    <h2>Informe</h2>
-    <div class="md">${md(r.markdown.replace(/^# .*\n/, ''))}</div>
-    <div class="buttons">
-      <button type="button" id="run-audit" title="Usa tu plan de Claude">${icon('spark')} Auditar calidad (últimos 7 días)</button>
-      <button type="button" class="primary" data-close>Cerrar</button>
+// ---------- informe (página propia en #/informe) ----------
+const RANGES = [[24, 'Últimas 24 h'], [72, '3 días'], [168, '7 días']];
+
+async function loadReport() {
+  const R = S.report;
+  R.loading = true;
+  renderMain();
+  const r = await act(() => api('GET', `/api/report?hours=${R.hours}`));
+  R.loading = false;
+  if (r) R.markdown = r.markdown;
+  if (isReportRoute()) renderMain();
+}
+
+/** Barras horizontales simples (HTML con anchos proporcionales; el número siempre visible). */
+function hbars(rows) {
+  const max = Math.max(1, ...rows.map((r) => r.n));
+  return `<ul class="hbars">${rows.map((r) => `<li><span class="hb-lbl">${r.label}</span>
+    <span class="hb-track"><span class="hb-fill ${r.tone}" style="width:${r.n ? Math.max(3, Math.round((r.n / max) * 100)) : 0}%"></span></span>
+    <span class="hb-n">${r.n}</span></li>`).join('')}</ul>`;
+}
+
+function autopilotCard() {
+  const st = S.state;
+  const night = st.autopilot?.lastNight;
+  const sched = st.config.schedule;
+  if (!night) {
+    return `<div class="panel-card"><h2>${icon('moon')} Autopilot</h2>
+      <p class="muted">${sched?.enabled ? `Programado de ${esc(sched.window)}. Todavía no corrió ninguna noche.` : 'Apagado. Activalo en Configuración para que la flota trabaje sola de noche, con las reglas que elijas.'}</p>
+      ${sched?.enabled ? '' : `<button data-action="settings">${icon('gear')} Configurar Autopilot</button>`}</div>`;
+  }
+  const from = Date.parse(night.startedAt);
+  // Desde que empezó la noche: los agentes en curso terminan su tarea aunque la ventana ya haya cerrado.
+  const auto = st.tasks.filter((t) => t.status === 'merged' && t.mergedBy === 'autopilot' && Date.parse(t.mergedAt) >= from).length;
+  const reverted = st.tasks.filter((t) => t.reverted && Date.parse(t.updatedAt) >= from).length;
+  const stat = (n, l, tone = '') => `<div class="mini-stat ${n ? tone : ''}"><b>${n}</b><span>${l}</span></div>`;
+  return `<div class="panel-card"><h2>${icon('moon')} Autopilot · última noche</h2>
+    <p class="muted">${new Date(from).toLocaleDateString('es', { weekday: 'long', day: 'numeric', month: 'long' })}, de ${hhmm(night.startedAt)} a ${night.endedAt ? hhmm(night.endedAt) : 'ahora (en curso)'}.</p>
+    <div class="mini-stats">
+      ${stat(night.proposed || 0, 'propuestas del Product Manager', 'accent')}
+      ${stat(night.autoAccepted || 0, 'aprobadas solas por la política', 'accent')}
+      ${stat(auto, auto === 1 ? 'integrada sola' : 'integradas solas', 'ok')}
+      ${stat(reverted, reverted === 1 ? 'revertida' : 'revertidas', 'bad')}
+    </div></div>`;
+}
+
+function renderReport() {
+  const st = S.state;
+  const R = S.report;
+  if (R.markdown === null && !R.loading) { loadReport(); return; }
+  const count = (status) => st.tasks.filter((t) => t.status === status).length;
+  const m = st.metrics;
+  $('#main').innerHTML = `<div class="page">
+    <div class="page-head">
+      <a class="back" href="#/">${icon('back')} Tablero</a>
+      <h1>Informe</h1>
+      <div class="segmented" role="group" aria-label="Período del informe">${RANGES.map(([h, l]) => `<button type="button" data-action="report-range" data-hours="${h}" aria-pressed="${R.hours === h}" class="${R.hours === h ? 'on' : ''}">${l}</button>`).join('')}</div>
     </div>
-    <div id="audit-out" class="md"></div>
-  </div>`);
-  $('#run-audit').addEventListener('click', async (e) => {
-    e.target.disabled = true;
-    $('#audit-out').innerHTML = '<p class="hint">El Auditor de calidad está revisando los commits recientes. Puede tardar unos minutos…</p>';
-    const a = await act(() => api('POST', '/api/audit'));
-    $('#audit-out').innerHTML = a ? `<h3>Auditoría de calidad</h3>${md(a.text)}` : '';
-    e.target.disabled = false;
-  });
+    <div class="report-grid">
+      <div class="panel-card"><h2>${icon('report')} Integraciones por día</h2>
+        <p class="muted">${m.merged7d} en los últimos 7 días · ${m.firstTryRate === null ? 'sin datos de primer intento' : `${m.firstTryRate}% al primer intento`}</p>
+        <div class="chart-lg">${weekChart(m.perDay)}</div></div>
+      <div class="panel-card"><h2>${icon('clock')} Estado de las tareas ahora</h2>
+        ${hbars([
+    { label: 'Esperan tu OK', n: count('ready_to_merge'), tone: 'ok' },
+    { label: 'Necesitan tu ayuda', n: count('needs_human'), tone: 'bad' },
+    { label: 'Propuestas', n: count('proposed'), tone: 'warn' },
+    { label: 'En cola', n: count('queued'), tone: 'neutral' },
+    { label: 'Trabajando', n: count('running') + count('merging'), tone: 'run' },
+  ])}</div>
+      ${autopilotCard()}
+    </div>
+    <div class="panel-card">
+      <div class="card-head"><h2>${icon('file')} Detalle</h2>
+        <button type="button" data-action="copy-report" ${R.markdown ? '' : 'disabled'}>${icon('copy')} Copiar markdown</button></div>
+      ${R.loading && !R.markdown ? '<p class="muted">Armando el informe…</p>' : `<div class="md report-md">${md((R.markdown || '').replace(/^# .*\n/, ''))}</div>`}
+    </div>
+    <div class="panel-card">
+      <div class="card-head"><h2>${icon('spark')} Auditoría de calidad</h2>
+        <button type="button" data-action="run-audit" ${R.auditing ? 'disabled' : ''} title="Usa tu plan de Claude">${R.auditing ? '<span class="pulse"></span> Auditando…' : `${icon('spark')} Auditar últimos 7 días`}</button></div>
+      ${R.auditing ? '<p class="muted">El Auditor de calidad está revisando los commits recientes. Puede tardar unos minutos…</p>'
+    : R.audit ? `<div class="md">${md(R.audit)}</div>` : '<p class="muted">Un agente revisa los commits integrados en la última semana y señala desprolijidades que se repiten, para convertirlas en reglas.</p>'}
+    </div>
+  </div>`;
+}
+
+async function runAuditFromReport() {
+  const R = S.report;
+  R.auditing = true;
+  renderMain();
+  const a = await act(() => api('POST', '/api/audit'));
+  R.auditing = false;
+  if (a) R.audit = a.text;
+  renderMain();
+}
+
+async function copyReport() {
+  try {
+    await navigator.clipboard.writeText(S.report.markdown || '');
+    toast('Informe copiado en markdown');
+  } catch {
+    toast('No se pudo copiar: el navegador no dio permiso', 'error');
+  }
 }
 
 // ---------- eventos ----------
@@ -710,8 +938,20 @@ document.addEventListener('click', async (e) => {
     case 'pause': return act(() => api('POST', '/api/run/pause'), 'Pausando: los agentes terminan el paso actual');
     case 'settings': return settingsDialog();
     case 'projects': return projectsDialog();
-    case 'report': return reportDialog();
+    case 'report':
+      if (isReportRoute()) { S.report.markdown = null; return renderMain(); }
+      location.hash = '#/informe';
+      return undefined;
+    case 'report-range':
+      S.report.hours = Number(el.dataset.hours);
+      return loadReport();
+    case 'copy-report': return copyReport();
+    case 'run-audit': return runAuditFromReport();
     case 'demo': return createDemo();
+    case 'goto-column': return gotoColumn(el.dataset.col);
+    case 'dismiss-recap':
+      store.set(visitKey(), new Date().toISOString());
+      return renderMain();
     case 'open-recent': return openProject(el.dataset.path);
     case 'close': return closeTask();
     case 'approve': {
@@ -741,6 +981,12 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && e.target.matches?.('.card')) openTask(e.target.dataset.task);
 });
 $('#scrim').addEventListener('click', closeTask);
+window.addEventListener('hashchange', () => {
+  if (isReportRoute()) S.report.markdown = null; // al entrar, el informe se arma de nuevo
+  closeTask();
+  render();
+  window.scrollTo(0, 0);
+});
 
 // ?snapshot=1: carga el estado una sola vez, sin conexión en vivo (para capturas automáticas).
 if (new URLSearchParams(location.search).has('snapshot')) {

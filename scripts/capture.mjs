@@ -2,7 +2,7 @@
 /**
  * Capturas de Fleet Studio para verificar cambios visuales (sin dependencias: usa Edge/Chrome instalado).
  *
- *   node scripts/capture.mjs [--out .fleet-evidence] [--name prefijo] [--paths /,/otra]
+ *   node scripts/capture.mjs [--out .fleet-evidence] [--name prefijo] [--paths /,/#/informe]
  *
  * Levanta Studio con agentes simulados sobre una tienda demo con tareas en todos los estados
  * (propuestas, en cola, listas, que necesitan ayuda, integradas) y saca capturas en
@@ -65,6 +65,11 @@ await runProposals(ctx);
 const help = ctx.store.all().find((t) => t.status === 'ready_to_merge');
 if (help) ctx.store.update(help.id, { status: 'needs_human', error: 'El QA Verifier RECHAZÓ el trabajo: el total con descuento sigue dando 81 (simulado).' }, 'necesita revisión humana');
 ctx.store.add({ title: 'Agregar envío gratis desde $50.000', area: 'carrito', category: 'feature', risk: 'medium' });
+// Una noche de Autopilot reciente: una de las integradas entró sola por la política.
+const merged = ctx.store.all().filter((t) => t.status === 'merged');
+if (merged[0]) ctx.store.update(merged[0].id, { mergedBy: 'autopilot', mergeDecision: { auto: true, reason: 'Bug de riesgo medio: la política permite integrarlo solo.' } });
+const hoursAgo = (h) => new Date(Date.now() - h * 3600_000).toISOString();
+fs.writeFileSync(path.join(repo, '.fleet', 'autopilot.json'), JSON.stringify({ nights: [{ startedAt: hoursAgo(7), endedAt: hoursAgo(1), proposed: 2, autoAccepted: 1, notes: [] }] }));
 
 // 2. Servidor
 const server = createStudioServer({ engine, fleetRoot: tmp });
@@ -79,6 +84,11 @@ const VIEWS = [
 ];
 const SCHEMES = [{ name: 'claro', flag: 'preferredColorScheme=1' }, { name: 'oscuro', flag: 'preferredColorScheme=0' }];
 const shots = [];
+// El ?snapshot=1 va antes del #: las rutas de la UI (por ejemplo /#/informe) viven en el hash.
+const snapshotUrl = (p) => {
+  const [pathPart, hash = ''] = p.split('#');
+  return `${base}${pathPart || '/'}${pathPart.includes('?') ? '&' : '?'}snapshot=1${hash ? `#${hash}` : ''}`;
+};
 for (const p of paths) {
   const slug = p === '/' ? 'inicio' : p.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '');
   for (const v of VIEWS) {
@@ -88,7 +98,7 @@ for (const p of paths) {
         '--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run', '--no-default-browser-check',
         `--user-data-dir=${path.join(tmp, `profile-${v.name}-${s.name}`)}`,
         `--window-size=${v.size}`, `--blink-settings=${s.flag}`, '--virtual-time-budget=6000',
-        `--screenshot=${file}`, `${base}${p}${p.includes("?") ? "&" : "?"}snapshot=1`,
+        `--screenshot=${file}`, snapshotUrl(p),
       ], 30_000);
       if (fs.existsSync(file)) shots.push(file);
       else console.error(`No se pudo capturar ${file}: ${r.stderr}`.slice(0, 300));
